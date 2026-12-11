@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { getDemoLeads } from "@/data/demo-leads";
 
 function parseSearchQuery(query: string) {
   const cleaned = query.trim();
@@ -56,39 +55,6 @@ export async function POST(request: Request) {
       ? requestedLimit
       : 10;
 
-    // ================================================================
-    // DEMO MODE — FAIL-SAFE DEFAULT
-    //
-    // Demo mode is ON by default. Real Apify mode is only used when
-    // DEMO_MODE is explicitly set to "false", "0", or "no".
-    //
-    // This means: even if the env var is missing, misconfigured, or
-    // has trailing whitespace, the app falls back to demo data
-    // instead of making a real Apify request.
-    // ================================================================
-    const demoModeRaw = process.env.DEMO_MODE ?? "(undefined)";
-    const demoMode = String(demoModeRaw).trim().toLowerCase();
-
-    console.log(
-      `[DEMO MODE DEBUG] raw="${demoModeRaw}" normalized="${demoMode}"`
-    );
-
-    const isDemoMode =
-      demoMode !== "false" && demoMode !== "0" && demoMode !== "no";
-
-    if (isDemoMode) {
-      const demoResults = getDemoLeads(selectedLimit);
-
-      return NextResponse.json({
-        count: demoResults.length,
-        queries: cleanedQueries,
-        results: demoResults,
-      });
-    }
-
-    // ================================================================
-    // REAL MODE — only reached when DEMO_MODE is explicitly false.
-    // ================================================================
     const apiToken = process.env.APIFY_API_TOKEN;
 
     if (!apiToken) {
