@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type KeyboardEvent } from "react";
+import { useState, useRef, useEffect, type KeyboardEvent } from "react";
 import * as XLSX from "xlsx";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,10 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [searched, setSearched] = useState(false);
   const [maxResults, setMaxResults] = useState("10");
+  const [includeEmails, setIncludeEmails] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const handleSearch = async () => {
     const queries = queryText
@@ -55,6 +59,14 @@ export default function Home() {
     setError(null);
     setResults([]);
     setSearched(true);
+    setElapsed(0);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    timerRef.current = setInterval(() => {
+      setElapsed((s) => s + 1);
+    }, 1000);
 
     try {
       const response = await fetch("/api/search", {
@@ -62,7 +74,8 @@ export default function Home() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ queries, maxResults }),
+        body: JSON.stringify({ queries, maxResults, includeEmails }),
+        signal: controller.signal,
       });
 
       const data = await response.json();
@@ -73,12 +86,25 @@ export default function Home() {
       } else {
         setResults(data.results || []);
       }
-    } catch {
-      setError("Network error. Please try again.");
-      setResults([]);
+    } catch (e: any) {
+      if (e?.name === "AbortError") {
+        // cancelled; no error banner
+      } else {
+        setError("Network error. Please try again.");
+        setResults([]);
+      }
     } finally {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      abortRef.current = null;
       setLoading(false);
     }
+  };
+
+  const handleCancel = () => {
+    abortRef.current?.abort();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -287,6 +313,16 @@ Gyms in Toronto`}
                   </span>
 
                   <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-2 text-sm text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={includeEmails}
+                        onChange={(e) => setIncludeEmails(e.target.checked)}
+                        disabled={loading}
+                      />
+                      Include emails (slower)
+                    </label>
+
                     <select
                       value={maxResults}
                       onChange={(e) => setMaxResults(e.target.value)}
@@ -298,6 +334,12 @@ Gyms in Toronto`}
                       <option value="50">50 leads</option>
                       <option value="100">100 leads</option>
                     </select>
+
+                    {(maxResults === "50" || maxResults === "100") && (
+                      <span className="text-xs text-slate-500">
+                        Larger searches take longer.
+                      </span>
+                    )}
 
                     <Button
                       className="h-10 rounded-lg bg-slate-950 px-5 text-sm font-semibold shadow-lg shadow-slate-900/10 transition hover:bg-slate-800"
@@ -358,9 +400,21 @@ Gyms in Toronto`}
                   </h3>
 
                   <p className="mt-2 max-w-md text-sm leading-6 text-slate-500">
-                    Searching businesses, collecting available contact
-                    information, and organizing the results.
+                    Searching Google Maps... usually 20-60 seconds for 10 leads.
+                    {includeEmails ? " Email search takes longer." : ""}
                   </p>
+
+                  <p className="mt-2 text-sm font-medium text-slate-700">
+                    {elapsed}s
+                  </p>
+
+                  <button
+                    type="button"
+                    onClick={handleCancel}
+                    className="mt-4 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
 
                   <div className="mt-6 flex flex-wrap justify-center gap-2">
                     <span className="rounded-full bg-slate-50 px-3 py-1.5 text-xs text-slate-500">

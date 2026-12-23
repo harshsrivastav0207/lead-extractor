@@ -18,10 +18,37 @@ function parseSearchQuery(query: string) {
   };
 }
 
+type CacheEntry = {
+  value: { count: number; queries: string[]; results: any[] };
+  expires: number;
+};
+
+const cache = new Map<string, CacheEntry>();
+const CACHE_TTL = 10 * 60 * 1000;
+const CACHE_MAX = 20;
+
+function cacheGet(key: string) {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expires) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function cacheSet(key: string, value: CacheEntry["value"]) {
+  if (cache.size >= CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(key, { value, expires: Date.now() + CACHE_TTL });
+}
+
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { queries, maxResults } = body;
+    const { queries, maxResults, includeEmails } = body;
 
     if (!Array.isArray(queries) || queries.length === 0) {
       return NextResponse.json(
@@ -41,12 +68,6 @@ export async function POST(request: Request) {
       );
     }
 
-    /*
-     * SAFETY LIMIT
-     *
-     * The API will NEVER request more than 100 results
-     * for a single search query.
-     */
     const allowedLimits = [10, 25, 50, 100];
 
     const requestedLimit = Number(maxResults);
@@ -54,6 +75,19 @@ export async function POST(request: Request) {
     const selectedLimit = allowedLimits.includes(requestedLimit)
       ? requestedLimit
       : 10;
+
+    const emailsOn = includeEmails === true;
+
+    const cacheKey = JSON.stringify({
+      queries: cleanedQueries,
+      limit: selectedLimit,
+      includeEmails: emailsOn,
+    });
+
+    const cached = cacheGet(cacheKey);
+    if (cached) {
+      return NextResponse.json(cached);
+    }
 
     const apiToken = process.env.APIFY_API_TOKEN;
 
@@ -70,63 +104,71 @@ export async function POST(request: Request) {
       `https://api.apify.com/v2/acts/${actorId}` +
       `/run-sync-get-dataset-items?token=${apiToken}`;
 
-    const allResults: any[] = [];
+    let allResults: any[] = [];
 
-    for (const query of cleanedQueries) {
-      const { searchTerm, location } = parseSearchQuery(query);
+    try {
+      const perQuery = await Promise.all(
+        cleanedQueries.map(async (query: string) => {
+          const { searchTerm, location } = parseSearchQuery(query);
 
-      const apifyInput: Record<string, unknown> = {
-        searchStringsArray: [searchTerm],
+          const apifyInput: Record<string, unknown> = {
+            searchStringsArray: [searchTerm],
 
-        // HARD SAFETY LIMIT: maximum 100
-        maxCrawledPlacesPerSearch: selectedLimit,
+            maxCrawledPlacesPerSearch: selectedLimit,
 
-        language: "en",
+            language: "en",
 
-        // Email enrichment
-        scrapeContacts: true,
-        maximumLeadsEnrichmentRecords: 0,
+            scrapeContacts: emailsOn,
+            maximumLeadsEnrichmentRecords: 0,
 
-        // Reduce unnecessary data/cost
-        maxReviews: 0,
-        maxImages: 0,
-        includeWebResults: false,
-        scrapeDirectories: false,
-        scrapePlaceDetailPage: false,
-        enableCompetitorAnalysis: false,
-      };
+            maxReviews: 0,
+            maxImages: 0,
+            includeWebResults: false,
+            scrapeDirectories: false,
+            scrapePlaceDetailPage: false,
+            enableCompetitorAnalysis: false,
+          };
 
-      if (location) {
-        apifyInput.locationQuery = location;
+          if (location) {
+            apifyInput.locationQuery = location;
+          }
+
+          const apifyResponse = await fetch(apifyUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(apifyInput),
+          });
+
+          if (!apifyResponse.ok) {
+            const errorText = await apifyResponse.text();
+
+            console.error("Apify error:", errorText);
+
+            throw new Error(query);
+          }
+
+          const rawData = await apifyResponse.json();
+
+          if (Array.isArray(rawData)) {
+            return rawData;
+          }
+          return [];
+        })
+      );
+
+      for (const r of perQuery) {
+        allResults.push(...r);
       }
-
-      const apifyResponse = await fetch(apifyUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(apifyInput),
-      });
-
-      if (!apifyResponse.ok) {
-        const errorText = await apifyResponse.text();
-
-        console.error("Apify error:", errorText);
-
-        return NextResponse.json(
-          { error: `Failed to fetch data for: ${query}` },
-          { status: 502 }
-        );
-      }
-
-      const rawData = await apifyResponse.json();
-
-      if (Array.isArray(rawData)) {
-        allResults.push(...rawData);
-      }
+    } catch (err) {
+      const query = err instanceof Error ? err.message : cleanedQueries[0];
+      return NextResponse.json(
+        { error: `Failed to fetch data for: ${query}` },
+        { status: 502 }
+      );
     }
 
-    // Deduplicate
     const seen = new Set<string>();
     const deduped: any[] = [];
 
@@ -218,11 +260,15 @@ export async function POST(request: Request) {
         null,
     }));
 
-    return NextResponse.json({
+    const payload = {
       count: normalizedResults.length,
       queries: cleanedQueries,
       results: normalizedResults,
-    });
+    };
+
+    cacheSet(cacheKey, payload);
+
+    return NextResponse.json(payload);
   } catch (error) {
     console.error("Route error:", error);
 
